@@ -12,6 +12,41 @@ const PROTOCOL = process.env.NODE_ENV === 'production' ? 'https' : 'http';
 const MIN_SENDABLE_MSATS = 1000;        // 1 sat
 const MAX_SENDABLE_MSATS = 1000000000;  // 1M sats
 
+// ── Teto de float (contingência FIN-01) ──
+//
+// A wallet do servidor custodia temporariamente todo pagamento recebido para
+// usuário offline. Sem teto, um vazamento da SPARK_MNEMONIC drena o float
+// INTEIRO de uma vez. Com teto, o pior cenário vira "perda limitada a N sats".
+//
+// O cálculo é: saldo_atual + pendentes_ainda_nao_forwardados. Se passar do
+// teto, recusamos NOVOS recebimentos offline com erro LNURL claro — o pagador
+// vê a mensagem e não perde nada (o pagamento nem é criado).
+//
+// BRIX_MAX_FLOAT_SATS=0 desliga o teto (comportamento anterior).
+const MAX_FLOAT_SATS = parseInt(process.env.BRIX_MAX_FLOAT_SATS || '0', 10);
+const FLOAT_WARN_RATIO = 0.8; // alerta em 80% do teto
+
+/**
+ * Quanto o servidor está segurando hoje: saldo da wallet + pendentes que ainda
+ * não foram repassados. Retorna null se não for possível medir (wallet off).
+ */
+async function currentFloatSats(db) {
+  if (!wallet.isEnabled()) return null;
+  try {
+    const bal = await wallet.getWalletBalance();
+    const balance = Number(bal?.balance_sats || 0);
+    const pending = db.prepare(`
+      SELECT COALESCE(SUM(amount_sats), 0) AS sats
+      FROM brix_pending_payments
+      WHERE status IN ('pending_payment', 'received', 'claiming', 'claim_failed', 'needs_funding')
+    `).get();
+    return balance + Number(pending?.sats || 0);
+  } catch (e) {
+    console.error(`[FLOAT] não consegui medir o float: ${e.message}`);
+    return null;
+  }
+}
+
 // Concurrent poll limiter: max 5 active polls per user to prevent resource exhaustion
 const activePolls = new Map();
 
@@ -208,6 +243,30 @@ router.get('/:identifier/callback', lnurlCallbackLimiter, async (req, res) => {
     db.prepare(`UPDATE brix_invoice_requests SET status = 'expired' WHERE id = ?`).run(requestId);
 
     if (serverInvoicePromise) {
+      // Teto de float: recusa ANTES de criar a invoice do servidor. O pagador
+      // recebe erro claro e não paga nada — melhor que aceitar e não conseguir
+      // repassar depois.
+      if (MAX_FLOAT_SATS > 0) {
+        const floatNow = await currentFloatSats(db);
+        if (floatNow !== null) {
+          if (floatNow + amountSats > MAX_FLOAT_SATS) {
+            console.warn(
+              `[FLOAT] ✗ recusado: float ${floatNow} + ${amountSats} > teto ${MAX_FLOAT_SATS} sats`
+            );
+            return res.json({
+              status: 'ERROR',
+              reason: 'BRIX temporariamente indisponível para novos recebimentos. Tente novamente mais tarde.',
+            });
+          }
+          if (floatNow + amountSats >= MAX_FLOAT_SATS * FLOAT_WARN_RATIO) {
+            console.warn(
+              `[FLOAT] ⚠️ ${Math.round((floatNow + amountSats) / MAX_FLOAT_SATS * 100)}% do teto ` +
+              `(${floatNow + amountSats}/${MAX_FLOAT_SATS} sats) — considere repassar pendentes`
+            );
+          }
+        }
+      }
+
       console.log(`[LNURL] App offline for ${lnAddress} — using server wallet fallback for ${amountSats} sats`);
 
       const serverInvoice = await serverInvoicePromise;
