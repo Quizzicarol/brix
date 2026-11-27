@@ -23,8 +23,13 @@ const MAX_SENDABLE_MSATS = 1000000000;  // 1M sats
 // vê a mensagem e não perde nada (o pagamento nem é criado).
 //
 // BRIX_MAX_FLOAT_SATS=0 desliga o teto (comportamento anterior).
+// BRIX_FLOAT_ALERT_SATS define o gatilho do aviso (default: 80% do teto).
 const MAX_FLOAT_SATS = parseInt(process.env.BRIX_MAX_FLOAT_SATS || '0', 10);
-const FLOAT_WARN_RATIO = 0.8; // alerta em 80% do teto
+const FLOAT_ALERT_SATS = parseInt(
+  process.env.BRIX_FLOAT_ALERT_SATS || String(Math.floor(MAX_FLOAT_SATS * 0.8)),
+  10
+);
+const FLOAT_ALERT_THROTTLE_MS = 6 * 3600 * 1000; // no máximo 1 alerta a cada 6h
 
 /**
  * Quanto o servidor está segurando hoje: saldo da wallet + pendentes que ainda
@@ -44,6 +49,39 @@ async function currentFloatSats(db) {
   } catch (e) {
     console.error(`[FLOAT] não consegui medir o float: ${e.message}`);
     return null;
+  }
+}
+
+/**
+ * Avisa o admin (push + log) quando o float cruza o gatilho.
+ * Throttle de 6h para não virar spam a cada recebimento.
+ */
+async function maybeAlertFloat(db, floatNow) {
+  if (FLOAT_ALERT_SATS <= 0 || floatNow < FLOAT_ALERT_SATS) return;
+  try {
+    const last = db.prepare(
+      "SELECT value FROM brix_meta WHERE key = 'float_alert_last'"
+    ).get()?.value;
+    const lastMs = last ? parseInt(last, 10) : 0;
+    if (Date.now() - lastMs < FLOAT_ALERT_THROTTLE_MS) return;
+
+    db.prepare(
+      "REPLACE INTO brix_meta (key, value) VALUES ('float_alert_last', ?)"
+    ).run(String(Date.now()));
+
+    const pct = MAX_FLOAT_SATS > 0
+      ? Math.round((floatNow / MAX_FLOAT_SATS) * 100)
+      : 0;
+    const title = 'BRIX: float alto';
+    const body = MAX_FLOAT_SATS > 0
+      ? `${floatNow} sats guardados (${pct}% do teto de ${MAX_FLOAT_SATS}). Repasse pendentes.`
+      : `${floatNow} sats guardados (acima do gatilho de ${FLOAT_ALERT_SATS}).`;
+
+    console.warn(`[FLOAT] ⚠️ ALERTA: ${body}`);
+    const { sendAdminAlertPush } = require('../services/push');
+    await sendAdminAlertPush(title, body);
+  } catch (e) {
+    console.error(`[FLOAT] falha ao enviar alerta: ${e.message}`);
   }
 }
 
@@ -258,12 +296,7 @@ router.get('/:identifier/callback', lnurlCallbackLimiter, async (req, res) => {
               reason: 'BRIX temporariamente indisponível para novos recebimentos. Tente novamente mais tarde.',
             });
           }
-          if (floatNow + amountSats >= MAX_FLOAT_SATS * FLOAT_WARN_RATIO) {
-            console.warn(
-              `[FLOAT] ⚠️ ${Math.round((floatNow + amountSats) / MAX_FLOAT_SATS * 100)}% do teto ` +
-              `(${floatNow + amountSats}/${MAX_FLOAT_SATS} sats) — considere repassar pendentes`
-            );
-          }
+          await maybeAlertFloat(db, floatNow + amountSats);
         }
       }
 
