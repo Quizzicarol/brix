@@ -235,6 +235,11 @@ router.get('/:identifier/callback', lnurlCallbackLimiter, async (req, res) => {
     const lnAddress = `${identifier}@${DOMAIN}`;
     const sanitizedComment = comment ? String(comment).slice(0, 140) : null;
 
+    // Reserva em voo (teto de float): declarada aqui para o finally poder
+    // liberar em qualquer caminho de saída, inclusive exceção.
+    let inflightReserved = false;
+    let inflightRequestId = null;
+
     // Limit concurrent polls per user to prevent resource exhaustion
     const pollKey = `user:${user.id}`;
     const currentPolls = activePolls.get(pollKey) || 0;
@@ -323,7 +328,6 @@ router.get('/:identifier/callback', lnurlCallbackLimiter, async (req, res) => {
     // paga e o pagador receberia erro depois de um invoice válido em mãos.
     let serverInvoicePromise = null;
     let floatBlocked = false;
-    let inflightReserved = false;
     if (wallet.isEnabled()) {
       if (MAX_FLOAT_SATS > 0) {
         const balance = await readBalanceSats();
@@ -347,6 +351,7 @@ router.get('/:identifier/callback', lnurlCallbackLimiter, async (req, res) => {
           } else {
             reserveInflight(requestId, amountSats);
             inflightReserved = true;
+            inflightRequestId = requestId;
             await maybeAlertFloat(db, committed + amountSats);
           }
         }
@@ -446,9 +451,17 @@ router.get('/:identifier/callback', lnurlCallbackLimiter, async (req, res) => {
       reason: 'Failed to generate invoice',
     });
   } finally {
+    // Libera a reserva em voo se ela não foi consumida por um caminho de
+    // sucesso. Sem isso, uma exceção deixaria o valor reservado até o TTL,
+    // bloqueando recebimentos legítimos por até 2 minutos.
+    if (inflightReserved && inflightRequestId) {
+      releaseInflight(inflightRequestId);
+    }
+
     // Decrement concurrent poll counter
     const pollKey = `user:${user.id}`;
-    const count = activePolls.get(pollKey) || 1;    if (count <= 1) {
+    const count = activePolls.get(pollKey) || 1;
+    if (count <= 1) {
       activePolls.delete(pollKey);
     } else {
       activePolls.set(pollKey, count - 1);
