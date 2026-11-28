@@ -56,9 +56,18 @@ let _balanceCache = { at: 0, sats: null };
 
 // Reserva em voo: entre aprovar um recebimento e o pagador efetivamente pagar,
 // o saldo NÃO muda. Sem esta reserva, N requisições concorrentes leem o mesmo
-// saldo, todas passam na checagem e o teto é estourado N vezes. A reserva
-// expira sozinha (TTL) para não vazar se o pagador desistir.
-const INFLIGHT_TTL_MS = 2 * 60 * 1000; // janela do callback LNURL
+// saldo, todas passam na checagem e o teto é estourado N vezes.
+//
+// Duas janelas distintas, duas defesas:
+//   1. DENTRO da requisição (entre checar e gravar a linha) → reserva em memória
+//   2. ENTRE o callback retornar e o pagador pagar → contagem no banco
+//
+// A janela 2 é a que o revisor apontou: a reserva em memória era liberada no
+// finally, mas o saldo só muda quando o pagador paga (segundos/minutos depois).
+// Resolvido contando as linhas 'pending_payment' — invoice emitida e ainda não
+// paga. Elas NÃO estão no saldo (o pagador não pagou) e expiram sozinhas em 1h
+// (payment-forward §5), então a contagem se limpa sem intervenção.
+const INFLIGHT_TTL_MS = 2 * 60 * 1000; // só a janela da requisição
 const _inflight = new Map(); // id -> { sats, at }
 
 function _pruneInflight(now) {
@@ -81,6 +90,29 @@ function reserveInflight(id, sats, now = Date.now()) {
 
 function releaseInflight(id) {
   _inflight.delete(id);
+}
+
+/**
+ * Sats comprometidos que ainda NÃO estão no saldo: invoices emitidas pelo
+ * servidor e ainda não pagas (status 'pending_payment').
+ *
+ * NÃO inclui 'received'/'claiming'/'claim_failed'/'needs_funding' — esses já
+ * estão no saldo (o pagador pagou) e somá-los contaria duas vezes.
+ * NÃO inclui 'forwarded' (saiu da wallet) nem 'expired' (nunca foi pago).
+ */
+function pendingInvoiceSats(db) {
+  try {
+    const row = db.prepare(`
+      SELECT COALESCE(SUM(amount_sats), 0) AS sats
+      FROM brix_pending_payments
+      WHERE status = 'pending_payment'
+    `).get();
+    return Number(row?.sats || 0);
+  } catch (e) {
+    // Fail-closed: sem saber o comprometido, o chamador trata como desconhecido.
+    console.error(`[FLOAT] não consegui contar pending_payment: ${e.message}`);
+    return null;
+  }
 }
 
 /**
@@ -331,20 +363,25 @@ router.get('/:identifier/callback', lnurlCallbackLimiter, async (req, res) => {
     if (wallet.isEnabled()) {
       if (MAX_FLOAT_SATS > 0) {
         const balance = await readBalanceSats();
-        if (balance === null) {
-          // Fail-closed: sem saber o saldo, não aceitamos custódia nova.
+        const pending = pendingInvoiceSats(db);
+        if (balance === null || pending === null) {
+          // Fail-closed: sem saber o saldo ou o comprometido, não aceitamos
+          // custódia nova.
           floatBlocked = true;
-          console.error('[FLOAT] fallback bloqueado: saldo desconhecido (fail-closed)');
+          console.error(
+            `[FLOAT] fallback bloqueado: ${balance === null ? 'saldo' : 'pending_payment'} desconhecido (fail-closed)`
+          );
         } else {
-          // Soma a reserva em voo: requisições concorrentes ainda não pagas
-          // não aparecem no saldo, mas vão aparecer. Sem isso, N callbacks
-          // simultâneos passariam juntos e estourariam o teto.
-          const committed = balance + inflightSats();
+          // Soma três parcelas:
+          //   balance  → sats que já entraram na wallet
+          //   pending  → invoices emitidas e ainda não pagas (janela do pagador)
+          //   inflight → requisições concorrentes dentro desta mesma janela
+          const committed = balance + pending + inflightSats();
           if (committed + amountSats > MAX_FLOAT_SATS) {
             floatBlocked = true;
             console.warn(
-              `[FLOAT] fallback bloqueado: saldo ${balance} + em voo ${committed - balance} ` +
-              `+ ${amountSats} > teto ${MAX_FLOAT_SATS} sats`
+              `[FLOAT] fallback bloqueado: saldo ${balance} + pendentes ${pending} ` +
+              `+ em voo ${inflightSats()} + ${amountSats} > teto ${MAX_FLOAT_SATS} sats`
             );
             // Avisa mesmo na recusa: é o momento em que a Carol mais precisa saber.
             await maybeAlertFloat(db, committed, 'teto atingido, recebimentos recusados');

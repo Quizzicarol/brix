@@ -195,7 +195,6 @@ function decideWithInflight(balance, inflight, amountSats, maxFloat) {
 }
 
 console.log('\nreserva em voo (anti-race de callbacks concorrentes):');
-
 t('sem reserva, decisao normal', () => {
   assert.strictEqual(decideWithInflight(1000000, 0, 50000, TETO), 'allow');
 });
@@ -248,6 +247,82 @@ t('reserva expirada nao bloqueia para sempre', () => {
     decideWithInflight(2900000, inflight.total(t0 + 180000), 50000, TETO),
     'allow'
   );
+});
+
+// ── Réplica: pendingInvoiceSats (janela entre callback e pagamento) ──
+// Conta SÓ 'pending_payment': invoice emitida, pagador ainda não pagou.
+// 'received'/'claiming'/'claim_failed'/'needs_funding' já estão no saldo.
+function pendingInvoiceSats(rows) {
+  return rows
+    .filter((r) => r.status === 'pending_payment')
+    .reduce((sum, r) => sum + r.amount_sats, 0);
+}
+
+// Decisão completa: saldo + pendentes + em voo
+function decideFull(balance, pending, inflight, amountSats, maxFloat) {
+  if (maxFloat <= 0) return 'allow';
+  if (balance === null || pending === null) return 'reject';
+  if (balance + pending + inflight + amountSats > maxFloat) return 'reject';
+  return 'allow';
+}
+
+console.log('\njanela entre callback e pagamento (ressalva do revisor):');
+
+t('pending_payment conta como comprometido', () => {
+  const rows = [{ status: 'pending_payment', amount_sats: 50000 }];
+  assert.strictEqual(pendingInvoiceSats(rows), 50000);
+});
+
+t('received NAO conta (ja esta no saldo)', () => {
+  const rows = [
+    { status: 'received', amount_sats: 50000 },
+    { status: 'claiming', amount_sats: 30000 },
+    { status: 'claim_failed', amount_sats: 20000 },
+    { status: 'needs_funding', amount_sats: 10000 },
+  ];
+  assert.strictEqual(pendingInvoiceSats(rows), 0);
+});
+
+t('forwarded e expired NAO contam', () => {
+  const rows = [
+    { status: 'forwarded', amount_sats: 50000 },
+    { status: 'expired', amount_sats: 30000 },
+  ];
+  assert.strictEqual(pendingInvoiceSats(rows), 0);
+});
+
+t('REGRESSAO: janela do pagador nao estoura o teto', () => {
+  // Callback 1: saldo 2.95M, emite invoice de 50k (pending_payment), retorna.
+  // Reserva em memoria liberada no finally. Saldo AINDA 2.95M (nao pagou).
+  // Callback 2 chega: sem contar pending, veria 2.95M e aceitaria de novo.
+  const saldo = 2950000;
+  const pending = 50000; // invoice do callback 1, ainda nao paga
+  // 2.95M + 50k + 50k = 3.05M > 3.007M => rejeita
+  assert.strictEqual(decideFull(saldo, pending, 0, 50000, TETO), 'reject');
+});
+
+t('sem pending, o mesmo cenario permite', () => {
+  // Prova que e o pending que bloqueia, nao outra coisa
+  assert.strictEqual(decideFull(2950000, 0, 0, 50000, TETO), 'allow');
+});
+
+t('pending desconhecido recusa (fail-closed)', () => {
+  assert.strictEqual(decideFull(1000000, null, 0, 50000, TETO), 'reject');
+});
+
+t('pending expira sozinho (1h) e libera o teto', () => {
+  // payment-forward §5 marca 'expired' apos 1h sem pagamento
+  const antes = [{ status: 'pending_payment', amount_sats: 50000 }];
+  const depois = [{ status: 'expired', amount_sats: 50000 }];
+  assert.strictEqual(decideFull(2950000, pendingInvoiceSats(antes), 0, 50000, TETO), 'reject');
+  assert.strictEqual(decideFull(2950000, pendingInvoiceSats(depois), 0, 50000, TETO), 'allow');
+});
+
+t('as tres parcelas somam corretamente', () => {
+  // 2.8M + 100k + 50k = 2.95M. Faltam 57.428 para o teto de 3.007.428.
+  assert.strictEqual(decideFull(2800000, 100000, 50000, 57428, TETO), 'allow');
+  // um sat a mais estoura
+  assert.strictEqual(decideFull(2800000, 100000, 50000, 57429, TETO), 'reject');
 });
 
 console.log('\n' + pass + ' passaram, ' + fail + ' falharam');
