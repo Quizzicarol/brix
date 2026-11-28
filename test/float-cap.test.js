@@ -1,24 +1,36 @@
 // Teste do teto de float (contingência FIN-01).
 // Valida a lógica de decisão isolada — não sobe servidor nem toca wallet.
 // Roda com: node test/float-cap.test.js
+//
+// IMPORTANTE: as funções abaixo replicam a lógica do lnurl.js. Se a lógica
+// mudar lá, este teste precisa mudar junto. Ele existe para travar as
+// decisões de segurança, não para testar o Express.
 const assert = require('assert');
 
-// Replica a decisão do lnurl.js (mesma fórmula, isolada para teste).
-// Se a fórmula mudar no lnurl.js, este teste precisa mudar junto.
-function decide(floatNow, amountSats, maxFloat) {
-  if (maxFloat <= 0) return 'allow';
-  if (floatNow === null) return 'allow';
-  if (floatNow + amountSats > maxFloat) return 'reject';
+// ── Réplica: parseSatsEnv ──
+function parseSatsEnv(raw, fallback) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const n = Number(String(raw).trim());
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.floor(n);
+}
+
+// ── Réplica: decisão do teto ──
+// balance === null significa DESCONHECIDO (fail-closed), não vazio.
+function decide(balance, amountSats, maxFloat) {
+  if (maxFloat <= 0) return 'allow';          // teto desligado
+  if (balance === null) return 'reject';      // fail-closed
+  if (balance + amountSats > maxFloat) return 'reject';
   return 'allow';
 }
 
-// Replica maybeAlertFloat: dispara quando float >= gatilho.
+// ── Réplica: gatilho do alerta ──
 function shouldAlert(floatNow, alertAt) {
   if (alertAt <= 0) return false;
   return floatNow >= alertAt;
 }
 
-// Replica o throttle de 6h.
+// ── Réplica: throttle ──
 function throttled(lastMs, nowMs, windowMs = 6 * 3600 * 1000) {
   if (!lastMs) return false;
   return (nowMs - lastMs) < windowMs;
@@ -42,14 +54,46 @@ function t(name, fn) {
 const TETO = 3007428;
 const ALERTA = Math.floor(TETO * 0.8); // 2.405.942
 
-console.log('teto de float (R$ 10.000 = ' + TETO + ' sats):');
+console.log('parse do env (typo nao pode desligar o teto em silencio):');
+
+t('vazio usa fallback', () => {
+  assert.strictEqual(parseSatsEnv('', 0), 0);
+  assert.strictEqual(parseSatsEnv(undefined, 0), 0);
+});
+
+t('numero valido e aceito', () => {
+  assert.strictEqual(parseSatsEnv('3007428', 0), 3007428);
+});
+
+t('espacos sao tolerados', () => {
+  assert.strictEqual(parseSatsEnv('  3007428  ', 0), 3007428);
+});
+
+t('typo vira fallback (nao NaN)', () => {
+  assert.strictEqual(parseSatsEnv('3.007.428', 0), 0);
+  assert.strictEqual(parseSatsEnv('abc', 0), 0);
+});
+
+t('negativo vira fallback', () => {
+  assert.strictEqual(parseSatsEnv('-500', 0), 0);
+});
+
+t('decimal e truncado', () => {
+  assert.strictEqual(parseSatsEnv('1000.9', 0), 1000);
+});
+
+console.log('\nteto de float (R$ 10.000 = ' + TETO + ' sats):');
 
 t('teto desligado (0) sempre permite', () => {
   assert.strictEqual(decide(99999999, 50000, 0), 'allow');
 });
 
-t('float null (wallet off) permite', () => {
-  assert.strictEqual(decide(null, 50000, TETO), 'allow');
+t('saldo DESCONHECIDO recusa (fail-closed)', () => {
+  assert.strictEqual(decide(null, 50000, TETO), 'reject');
+});
+
+t('saldo zero permite', () => {
+  assert.strictEqual(decide(0, 50000, TETO), 'allow');
 });
 
 t('abaixo do teto permite', () => {
@@ -64,12 +108,24 @@ t('um sat acima do teto rejeita', () => {
   assert.strictEqual(decide(TETO - 49999, 50000, TETO), 'reject');
 });
 
-t('float ja no teto rejeita qualquer valor', () => {
+t('saldo ja no teto rejeita qualquer valor', () => {
   assert.strictEqual(decide(TETO, 1, TETO), 'reject');
 });
 
-t('float acima do teto rejeita', () => {
+t('saldo acima do teto rejeita', () => {
   assert.strictEqual(decide(TETO + 100000, 1000, TETO), 'reject');
+});
+
+console.log('\nREGRESSAO: pendentes NAO entram na conta (senao conta 2x):');
+
+t('saldo 1M + pendentes 1M nao deve rejeitar (teto 3M)', () => {
+  // O bug antigo somava pendentes ao saldo e recusava na metade do teto.
+  // Agora só o saldo conta: 1M + 50k = 1.05M < 3M => permite.
+  assert.strictEqual(decide(1000000, 50000, TETO), 'allow');
+});
+
+t('saldo 2.9M permite mesmo com muito pendente', () => {
+  assert.strictEqual(decide(2900000, 50000, TETO), 'allow');
 });
 
 console.log('\nalerta (gatilho em 80% = ' + ALERTA + ' sats):');
@@ -104,6 +160,94 @@ t('alerta 1h depois e bloqueado', () => {
 t('alerta 7h depois passa', () => {
   const now = Date.now();
   assert.strictEqual(throttled(now - 7 * 3600 * 1000, now), false);
+});
+
+// ── Réplica: reserva em voo (anti-race) ──
+const INFLIGHT_TTL_MS = 2 * 60 * 1000;
+
+function makeInflight() {
+  const map = new Map();
+  const prune = (now) => {
+    for (const [id, e] of map) if (now - e.at > INFLIGHT_TTL_MS) map.delete(id);
+  };
+  return {
+    total(now = Date.now()) {
+      prune(now);
+      let s = 0;
+      for (const e of map.values()) s += e.sats;
+      return s;
+    },
+    reserve(id, sats, now = Date.now()) {
+      prune(now);
+      map.set(id, { sats, at: now });
+    },
+    release(id) { map.delete(id); },
+    size() { return map.size; },
+  };
+}
+
+// Decisão com reserva em voo
+function decideWithInflight(balance, inflight, amountSats, maxFloat) {
+  if (maxFloat <= 0) return 'allow';
+  if (balance === null) return 'reject';
+  if (balance + inflight + amountSats > maxFloat) return 'reject';
+  return 'allow';
+}
+
+console.log('\nreserva em voo (anti-race de callbacks concorrentes):');
+
+t('sem reserva, decisao normal', () => {
+  assert.strictEqual(decideWithInflight(1000000, 0, 50000, TETO), 'allow');
+});
+
+t('reserva em voo conta para o teto', () => {
+  // saldo 2.9M + 100k em voo + 50k = 3.05M > 3.007M => rejeita
+  assert.strictEqual(decideWithInflight(2900000, 100000, 50000, TETO), 'reject');
+});
+
+t('REGRESSAO: 5 callbacks simultaneos nao estouram o teto', () => {
+  const inflight = makeInflight();
+  const saldo = 2900000;
+  const valor = 50000;
+  let aceitos = 0;
+  // 5 callbacks concorrentes, todos veem o mesmo saldo
+  for (let i = 0; i < 5; i++) {
+    const d = decideWithInflight(saldo, inflight.total(), valor, TETO);
+    if (d === 'allow') {
+      inflight.reserve('req' + i, valor);
+      aceitos++;
+    }
+  }
+  // 2.9M + 50k = 2.95M ok; +50k = 3.0M ok; +50k = 3.05M > teto => para em 2
+  assert.strictEqual(aceitos, 2, 'esperava 2 aceitos, veio ' + aceitos);
+  assert.strictEqual(inflight.total(), 100000);
+});
+
+t('reserva liberada volta a permitir', () => {
+  const inflight = makeInflight();
+  inflight.reserve('a', 100000);
+  assert.strictEqual(decideWithInflight(2900000, inflight.total(), 50000, TETO), 'reject');
+  inflight.release('a');
+  assert.strictEqual(decideWithInflight(2900000, inflight.total(), 50000, TETO), 'allow');
+});
+
+t('reserva expira sozinha (TTL 2min)', () => {
+  const inflight = makeInflight();
+  const t0 = Date.now();
+  inflight.reserve('a', 100000, t0);
+  assert.strictEqual(inflight.total(t0 + 60000), 100000);   // 1min: ainda vale
+  assert.strictEqual(inflight.total(t0 + 180000), 0);       // 3min: expirou
+});
+
+t('reserva expirada nao bloqueia para sempre', () => {
+  const inflight = makeInflight();
+  const t0 = Date.now();
+  inflight.reserve('a', 500000, t0);
+  // 3 minutos depois, a reserva sumiu e o teto volta a permitir
+  assert.strictEqual(
+    decideWithInflight(2900000, inflight.total(t0 + 180000), 50000, TETO),
+    'allow'
+  );
 });
 
 console.log('\n' + pass + ' passaram, ' + fail + ' falharam');
