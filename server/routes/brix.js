@@ -1096,8 +1096,17 @@ router.get('/address/:pubkey', (req, res) => {
     brix_address: `${primary.username}@${domain}`,
     username: primary.username,
     all_usernames: allUsernames,
+    // Só o dono chega aqui (NIP-98): a tela BRIX mostra as formas de receber.
+    phone: contatoLegivel(primary.phone),
+    email: contatoLegivel(primary.email),
   });
 });
+
+// decrypt() devolve o próprio texto cifrado quando falha — isso não vai para a tela.
+function contatoLegivel(valor) {
+  const claro = decrypt(valor);
+  return claro && !/^[0-9a-f]+:[0-9a-f]+:[0-9a-f]+$/i.test(claro) ? claro : null;
+}
 
 /**
  * GET /brix/find-by-email/:email
