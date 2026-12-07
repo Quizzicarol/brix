@@ -1545,14 +1545,16 @@ router.post('/register-push', (req, res) => {
   // checa se o patch que adiciona o handler pro claim esta instalado;
   // build antiga = nao emitir push (loga em brix_claim_push_log). Clientes
   // que nao mandam ficam NULL e sofrem o gate 'unknown_build'.
+  // iOS usa 2.000.000.000 + segundos desde 28/09/2026 (codemagic v826); Android ~1000.
   const appBuildRaw = req.body.app_build;
-  const appBuild = (typeof appBuildRaw === 'number' && Number.isInteger(appBuildRaw) && appBuildRaw > 0 && appBuildRaw < 100000)
+  const appBuild = (typeof appBuildRaw === 'number' && Number.isInteger(appBuildRaw) && appBuildRaw > 0 && appBuildRaw < 10000000000)
     ? appBuildRaw
     : null;
 
   const db = getDb();
-  // Update FCM token for ALL users with same pubkey (handles multiple usernames)
-  const result = db.prepare("UPDATE brix_users SET fcm_token = ?, app_build = ?, updated_at = datetime('now') WHERE nostr_pubkey = ? AND verified = 1").run(fcm_token, appBuild, pubkey);
+  // Update FCM token for ALL users with same pubkey (handles multiple usernames).
+  // Registro sem app_build (tela BRIX do app) nao apaga o build ja conhecido.
+  const result = db.prepare("UPDATE brix_users SET fcm_token = ?, app_build = COALESCE(?, app_build), updated_at = datetime('now') WHERE nostr_pubkey = ? AND verified = 1").run(fcm_token, appBuild, pubkey);
   if (result.changes === 0) {
     return res.status(404).json({ error: 'User not found' });
   }
