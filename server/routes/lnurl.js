@@ -262,15 +262,15 @@ router.get('/:identifier/callback', lnurlCallbackLimiter, async (req, res) => {
     return res.status(404).json({ status: 'ERROR', reason: 'User not found' });
   }
 
+  // Reserva em voo (teto de float): fora do try, senão o finally não a enxerga
+  // (ReferenceError em todo callback, depois da resposta → processo cai).
+  let inflightReserved = false;
+  let inflightRequestId = null;
+
   try {
     const amountSats = Math.floor(amountMsats / 1000);
     const lnAddress = `${identifier}@${DOMAIN}`;
     const sanitizedComment = comment ? String(comment).slice(0, 140) : null;
-
-    // Reserva em voo (teto de float): declarada aqui para o finally poder
-    // liberar em qualquer caminho de saída, inclusive exceção.
-    let inflightReserved = false;
-    let inflightRequestId = null;
 
     // Limit concurrent polls per user to prevent resource exhaustion
     const pollKey = `user:${user.id}`;
