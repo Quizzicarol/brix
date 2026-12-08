@@ -1,0 +1,85 @@
+name: Monitor de queda
+
+# Roda fora do Fly a cada 10 min. Se algo cair, a execução falha e o GitHub
+# manda e-mail para quem editou o agendamento por último (a Carol).
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      simular_falha:
+        description: 'Testar o alerta com um endereço que não existe'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
+jobs:
+  checar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Em repositório público o GitHub desliga o agendamento após 60 dias sem commit.
+      - name: Manter o agendamento ativo
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          ultimo=$(gh api "repos/$REPO/commits?per_page=1" --jq '.[0].commit.committer.date')
+          idade=$(( ( $(date +%s) - $(date -d "$ultimo" +%s) ) / 86400 ))
+          echo "ultimo commit ha $idade dias"
+          if [ "$idade" -ge 45 ]; then
+            sha=$(gh api "repos/$REPO/contents/.github/monitor-heartbeat" --jq .sha 2>/dev/null || true)
+            conteudo=$(date -u +%FT%TZ | base64)
+            if [ -n "$sha" ]; then
+              gh api -X PUT "repos/$REPO/contents/.github/monitor-heartbeat" -f message="monitor: manter agendamento ativo" -f content="$conteudo" -f sha="$sha" > /dev/null
+            else
+              gh api -X PUT "repos/$REPO/contents/.github/monitor-heartbeat" -f message="monitor: manter agendamento ativo" -f content="$conteudo" > /dev/null
+            fi
+          fi
+
+      - name: Checar servicos
+        env:
+          SIMULAR: ${{ inputs.simular_falha }}
+        run: |
+          alvos="bro-api|https://bro-api.fly.dev/health
+          brix|https://brix.fly.dev/health
+          brix-dominio|https://brix.brostr.app/health
+          site|https://brostr.app
+          relay|https://bro-relay2.fly.dev"
+          if [ "${SIMULAR:-false}" = "true" ]; then
+            alvos="$alvos
+          teste-do-alerta|https://bro-api.fly.dev/monitor-endereco-inexistente"
+          fi
+          falhas=""
+          while IFS='|' read -r nome url; do
+            nome=$(echo "$nome" | xargs)
+            [ -z "$nome" ] && continue
+            cabecalho=""
+            [ "$nome" = "relay" ] && cabecalho="Accept: application/nostr+json"
+            ok=0
+            for tentativa in 1 2 3; do
+              codigo=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 ${cabecalho:+-H "$cabecalho"} "$url" || true)
+              if [ "${codigo:-0}" -ge 200 ] 2>/dev/null && [ "$codigo" -lt 400 ]; then ok=1; break; fi
+              sleep 20
+            done
+            if [ "$ok" -eq 1 ]; then
+              echo "OK    $nome ($codigo)"
+            else
+              echo "FORA  $nome (${codigo:-sem resposta}) $url"
+              falhas="$falhas $nome"
+            fi
+          done <<< "$alvos"
+          if [ -n "$falhas" ]; then
+            echo "## Fora do ar:$falhas" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Fora do ar:$falhas"
+            exit 1
+          fi
+          echo "Tudo no ar" >> "$GITHUB_STEP_SUMMARY"
